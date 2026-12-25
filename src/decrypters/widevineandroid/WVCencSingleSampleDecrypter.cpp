@@ -252,6 +252,8 @@ void CWVCencSingleSampleDecrypterA::OnKeyStatusChangeNotify(
     else
       m_keys.emplace_back(keyInfo);
   }
+
+  m_isKeyStatusNotified = true;
 }
 
 bool CWVCencSingleSampleDecrypterA::ProvisionRequest()
@@ -344,6 +346,7 @@ bool CWVCencSingleSampleDecrypterA::KeyUpdateRequest(bool waitKeys, bool skipSes
 
   //! @todo: exists ways to wait callbacks without make uses of wait loop and thread sleep
   m_isKeyUpdateRequested = false;
+  m_isKeyStatusNotified = false;
   if (!SendSessionMessage(m_keyRequestData))
     return false;
 
@@ -359,6 +362,17 @@ bool CWVCencSingleSampleDecrypterA::KeyUpdateRequest(bool waitKeys, bool skipSes
       LOG::LogF(LOGERROR, "Timeout waiting for EVENT_KEYS_REQUIRED!");
       return false;
     }
+  }
+
+  // MediaDrm notifies the keys of the license from another thread,
+  // they must be known before the session is checked for a KID
+  if (waitKeys)
+  {
+    for (unsigned int i(0); i < 100 && !m_isKeyStatusNotified; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    if (!m_isKeyStatusNotified)
+      LOG::LogF(LOGWARNING, "Timeout waiting for the key status of the license");
   }
 
   if (m_cdmAdapter->GetKeySystem() != DRM::KS_PLAYREADY)
