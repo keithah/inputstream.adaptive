@@ -12,6 +12,7 @@
 #include "decrypters/HelperWv.h"
 #include "decrypters/IDecrypter.h"
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <map>
@@ -124,6 +125,7 @@ private:
 
   bool m_isProvisioningRequested;
   bool m_isKeyUpdateRequested;
+  std::atomic<bool> m_isKeyStatusNotified{false};
 
   std::vector<uint8_t> m_defaultKeyId;
 
