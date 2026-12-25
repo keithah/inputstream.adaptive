@@ -581,6 +581,8 @@ AP4_Result CFragmentedSampleReader::ProcessMoof(AP4_ContainerAtom* moof,
         return AP4_ERROR_INVALID_FORMAT;
 
       m_fragmentKid = BENTO4::GetTrafSeigKid(traf);
+      if (m_drmSession && !m_fragmentKid.empty())
+        m_drmSession->decrypter->RequestKey(m_fragmentKid, moof);
 
       bool isDefaultProtected{true};
       AP4_ContainerAtom* schi = m_protectedDesc->GetSchemeInfo()->GetSchiAtom();

@@ -17,6 +17,7 @@
 #include "cdm/media/cdm/cdm_adapter.h"
 #include "decrypters/Helpers.h"
 #include "utils/Base64Utils.h"
+#include "utils/Bento4Utils.h"
 #include "utils/CurlUtils.h"
 #include "utils/DigestMD5Utils.h"
 #include "utils/FileUtils.h"
@@ -35,6 +36,14 @@ namespace
 #ifdef TARGET_WEBOS
 constexpr size_t DECRYPTION_SVP_MARGIN = 64;
 #endif
+
+constexpr size_t MAX_OLD_SESSIONS = 2;
+// Min time before requesting again the license with the same PSSH of a media segment
+constexpr std::chrono::seconds KEY_REQUEST_RETRY_DELAY{30};
+
+// Serializes the session creation and the license requests of all the decrypters,
+// with key rotation they are made also by the threads of the stream readers
+std::recursive_mutex g_sessionMutex;
 
 cdm::StreamType ToCdmStreamType(DRM::DRMMediaType stream_type)
 {
@@ -82,6 +91,8 @@ CWVCencSingleSampleDecrypter::~CWVCencSingleSampleDecrypter()
   // since it is used wrapped in a shared_ptr the destructor will be called only
   // when the last stream "session" will be deleted, and so it can close the CDM session.
   CloseSessionId();
+  for (const std::string& sessionId : m_oldSessions)
+    CloseSession(sessionId);
 
   m_cdmAdapter->DetachObserver(this);
 }
@@ -90,6 +101,8 @@ SResult CWVCencSingleSampleDecrypter::CreateSession(const std::vector<uint8_t>& 
                                                     std::string_view licenseUrl,
                                                     bool skipSessionMessage)
 {
+  std::lock_guard<std::recursive_mutex> lock(g_sessionMutex);
+
   if (m_cdmAdapter->GetConfig().license.serverUri.empty())
   {
     LOG::LogF(LOGERROR, "The DRM license server url has not been configured");
@@ -244,13 +257,20 @@ void CWVCencSingleSampleDecrypter::CloseSessionId()
 {
   if (!m_strSession.empty())
   {
-    LOG::LogF(LOGDEBUG, "Closing widevine session ID: %s", m_strSession.c_str());
-    m_cdmAdapter->GetCDM()->CloseSession(++m_promiseId, m_strSession.data(),
-                                         static_cast<uint32_t>(m_strSession.size()));
-
-    LOG::LogF(LOGDEBUG, "Widevine session ID %s closed", m_strSession.c_str());
+    CloseSession(m_strSession);
     m_strSession.clear();
   }
+}
+
+void CWVCencSingleSampleDecrypter::CloseSession(const std::string& sessionId)
+{
+  LOG::LogF(LOGDEBUG, "Closing widevine session ID: %s", sessionId.c_str());
+  m_cdmAdapter->GetCDM()->CloseSession(++m_promiseId, sessionId.data(),
+                                       static_cast<uint32_t>(sessionId.size()));
+  std::erase_if(m_keys, [&sessionId](const DRM::KeyInfo& key)
+                { return key.sessionId == sessionId; });
+
+  LOG::LogF(LOGDEBUG, "Widevine session ID %s closed", sessionId.c_str());
 }
 
 AP4_DataBuffer CWVCencSingleSampleDecrypter::GetChallengeData()
@@ -260,6 +280,11 @@ AP4_DataBuffer CWVCencSingleSampleDecrypter::GetChallengeData()
 
 void CWVCencSingleSampleDecrypter::CheckLicenseRenewal()
 {
+  // Skipped while another thread is requesting a license
+  std::unique_lock<std::recursive_mutex> sessionLock(g_sessionMutex, std::try_to_lock);
+  if (!sessionLock.owns_lock())
+    return;
+
   {
     std::lock_guard<std::mutex> lock(m_renewalLock);
     if (!m_challenge.GetDataSize())
@@ -1075,5 +1100,55 @@ void CWVCencSingleSampleDecrypter::AddKeyId(const std::vector<uint8_t>& keyId)
   if (std::find(m_keys.begin(), m_keys.end(), key) == m_keys.end())
   {
     m_keys.push_back(key);
+  }
+}
+
+void CWVCencSingleSampleDecrypter::RequestKey(const std::vector<uint8_t>& keyId,
+                                              AP4_ContainerAtom* moof)
+{
+  std::lock_guard<std::recursive_mutex> lock(g_sessionMutex);
+
+  if (HasKeyId(keyId))
+    return;
+
+  AP4_PsshAtom* psshAtom = BENTO4::FindMoofPssh(moof, DRM::ID_WIDEVINE);
+  if (!psshAtom)
+    return;
+
+  const AP4_DataBuffer& data = psshAtom->GetData();
+  const std::vector<uint8_t> pssh =
+      DRM::PSSH::Make(DRM::ID_WIDEVINE, {}, {data.GetData(), data.GetData() + data.GetDataSize()});
+
+  // The PSSH is repeated on each segment, do not request again a license that has just failed
+  const auto now = std::chrono::steady_clock::now();
+  if (pssh == m_pssh && now - m_keyRequestTime < KEY_REQUEST_RETRY_DELAY)
+    return;
+  m_keyRequestTime = now;
+
+  LOG::LogF(LOGDEBUG, "Key rotation, requesting the license for KID %s",
+            STRING::ToHexadecimal(keyId).c_str());
+
+  const std::string prevSession = m_strSession;
+  m_strSession.clear();
+  m_defaultKeyId = keyId;
+  CreateSession(pssh, "", false);
+
+  if (!HasKeyId(keyId))
+  {
+    LOG::LogF(LOGERROR, "The license does not provide the key for KID %s",
+              STRING::ToHexadecimal(keyId).c_str());
+    CloseSessionId();
+    m_challenge.SetDataSize(0);
+    m_strSession = prevSession;
+    return;
+  }
+
+  if (!prevSession.empty())
+    m_oldSessions.emplace_back(prevSession);
+
+  if (m_oldSessions.size() > MAX_OLD_SESSIONS)
+  {
+    CloseSession(m_oldSessions.front());
+    m_oldSessions.pop_front();
   }
 }
